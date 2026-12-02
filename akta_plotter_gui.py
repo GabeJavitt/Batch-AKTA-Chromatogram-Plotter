@@ -1,280 +1,588 @@
-import sys
+"""
+ÄKTA Smart Plotter Pro - load UNICORN result .zip files and/or UNICORN
+curve-export .csv files, preview, and export either one figure per run or one
+combined figure (overlay or stacked panels).
+"""
+
+import ctypes
 import os
-import zipfile
-import io
-import struct
-import ctypes  # Needed for Taskbar icon fix
+import sys
 from pathlib import Path
-from collections import OrderedDict
-from xml.etree import ElementTree
-import xmltodict
 
-from PyQt5.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
-                              QHBoxLayout, QPushButton, QLabel, QLineEdit, 
-                              QFileDialog, QSpinBox, QGroupBox, QMessageBox, 
-                              QProgressBar, QTextEdit, QComboBox, QDoubleSpinBox,
-                              QListWidget, QAbstractItemView, QCheckBox)
-from PyQt5.QtCore import Qt, QThread, pyqtSignal
+from PyQt5.QtCore import Qt, QThread, QTimer, QSettings, pyqtSignal
 from PyQt5.QtGui import QIcon
+from PyQt5.QtWidgets import (
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDoubleSpinBox,
+    QFileDialog, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
+    QListWidget, QMainWindow, QMessageBox, QProgressBar, QPushButton,
+    QScrollArea, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem, QTextEdit,
+    QVBoxLayout, QWidget,
+)
+from matplotlib.backends.backend_agg import FigureCanvasAgg
+from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg
+from matplotlib.figure import Figure
 
-import matplotlib
-matplotlib.use('Agg')
-import matplotlib.pyplot as plt
+import plotting
+import unicorn
 
-# --- Windows Taskbar Icon Fix ---
+# --- Windows taskbar icon fix: identify the process so Windows uses our icon ---
 try:
-    # This identifies the process to Windows so it uses the custom icon in the taskbar
-    myappid = 'mycompany.aktaplotter.pro.v2' 
-    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(myappid)
+    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('aktaplotter.pro.v3')
 except Exception:
     pass
 
-# --- Core Data Engine ---
+PREVIEW_DPI = 100
+AUTO = -9999.0  # spin-box value that means "auto"
+COL_USE, COL_NAME, COL_CURVES, COL_INJ, COL_SRC = range(5)
 
-def return_on_failure(errors=(Exception,), default_value=None):
-    def decorator(f):
-        def applicator(*args, **kwargs):
-            try: return f(*args, **kwargs)
-            except errors: return default_value
-        return applicator
-    return decorator
 
-try_except_wrapper = return_on_failure(errors=(Exception,), default_value=None)
+class LoadThread(QThread):
+    loaded = pyqtSignal(object)
+    failed = pyqtSignal(str, str)
+    finished_all = pyqtSignal()
 
-class PcUni6(OrderedDict):
-    """Parses UNICORN zip files, including nested signal data."""
-    _zip_magic_start = b'\x50\x4B\x03\x04\x2D\x00\x00\x00\x08'
-    _zip_magic_end = b'\x50\x4B\x05\x06\x00\x00\x00\x00'
-
-    def __init__(self, inp_file):
+    def __init__(self, paths):
         super().__init__()
-        self.file_name = inp_file
-        self._loaded = False
+        self.paths = paths
 
-    def load_all_xml(self):
-        if not self._loaded: self.load()
-        for key in [k for k in self.keys() if (".Xml" in k and "dict" not in k)]:
-            self._xml_parse(key)
-
-    def load(self):
-        self._loaded = True
-        with open(self.file_name, 'rb') as f:
-            input_zip = zipfile.ZipFile(f)
-            zip_data = {i: input_zip.read(i) for i in input_zip.NameToInfo}
-            self.update(zip_data)
-            for key, val in zip_data.items():
-                tmp_raw = io.BytesIO(val)
-                if tmp_raw.read(9) == self._zip_magic_start:
-                    proper_zip = tmp_raw.getvalue()
-                    f_end = proper_zip.rindex(self._zip_magic_end) + 22
-                    tmp_raw = io.BytesIO(proper_zip[0:f_end])
-                if zipfile.is_zipfile(tmp_raw):
-                    inner = zipfile.ZipFile(tmp_raw)
-                    self[key] = {i: inner.read(i) for i in inner.NameToInfo}
-
-        for key in list(self.keys()):
-            if "Xml" in key: self[key + "_dict"] = self._unpack_xml(self[key])
-            elif isinstance(self[key], dict): self[key] = self._unpack_dict_data(self[key], key)
-
-    @try_except_wrapper
-    def _unpack_dict_data(self, data_entry, key):
-        for sub_key, sub_value in data_entry.items():
-            if "DataType" in sub_key: data_entry[sub_key] = sub_value.decode('utf-8').strip("\r\n")
-            elif "True" in key and "Xml" not in key: data_entry[sub_key] = self._unpacker(sub_value)
-            else: data_entry[sub_key] = self._unpack_xml(sub_value) if len(sub_value) > 24 else None
-        return data_entry
-
-    @staticmethod
-    def _unpacker(inp):
-        return [x[0] for x in struct.iter_unpack("<f", inp[47:-49])]
-
-    @staticmethod
-    @try_except_wrapper
-    def _unpack_xml(inp):
-        return xmltodict.parse(inp[inp.find(b"<"):].decode())
-
-    def _xml_parse(self, chrom_name):
-        chrom_key = chrom_name.replace(".Xml", "")
-        self[chrom_key] = {}
-        tree = ElementTree.fromstring(self[chrom_name])
-        
-        me = tree.find('EventCurves')
-        if me is not None:
-            for i in range(len(me)):
-                e_name = me[i].find('Name').text
-                if e_name == 'Fraction': e_name = 'Fractions'
-                e_data = [(float(e.find('EventVolume').text), e.find('EventText').text) for e in me[i].find('Events')]
-                self[chrom_key][e_name] = {'data': e_data, 'type': 'event'}
-
-        mc = tree.find('Curves')
-        if mc is not None:
-            for i in range(len(mc)):
-                d_name, d_fname = mc[i].find('Name').text, mc[i].find('CurvePoints')[0][1].text
-                d_unit = mc[i].find('AmplitudeUnit').text
-                try:
-                    vol, amp = self[d_fname]['CoordinateData.Volumes'], self[d_fname]['CoordinateData.Amplitudes']
-                    self[chrom_key][d_name] = {'data': list(zip(vol, amp)), 'unit': d_unit, 'type': 'signal'}
-                except: continue
-
-# --- Plotting Engine ---
-
-class ProcessingThread(QThread):
-    finished = pyqtSignal()
-    progress = pyqtSignal(int, str)
-    log = pyqtSignal(str)
-    
-    def __init__(self, file_list, output_folder, options):
-        super().__init__()
-        self.file_list, self.output_folder, self.options = file_list, output_folder, options
-    
     def run(self):
-        out_path = Path(self.output_folder); out_path.mkdir(parents=True, exist_ok=True)
-        for idx, f_path in enumerate(self.file_list):
+        for p in self.paths:
             try:
-                reader = PcUni6(str(f_path))
-                reader.load(); reader.load_all_xml()
-                if 'Chrom.1' in reader:
-                    ext = self.options['format']
-                    self.plot(reader['Chrom.1'], out_path / f"{Path(f_path).stem}.{ext}", Path(f_path).stem)
-                    self.log.emit(f"✓ {Path(f_path).name}")
-            except Exception as e: self.log.emit(f"✗ Error {Path(f_path).name}: {str(e)}")
-            self.progress.emit(int((idx+1)/len(self.file_list)*100), f"{idx+1}/{len(self.file_list)}")
-        self.finished.emit()
+                for sample in unicorn.load_sample(p):
+                    self.loaded.emit(sample)
+            except Exception as e:  # one bad file must not stop the batch
+                self.failed.emit(str(p), str(e))
+        self.finished_all.emit()
 
-    def plot(self, curves, out_path, title):
-        fig, ax1 = plt.subplots(figsize=(12, 7))
-        xlim, ylim, norm = self.options['xlim'], self.options['ylim'], self.options['normalize']
-        
-        # Plot Fractions (Filtered)
-        secondary = self.options['secondary_curves']
-        for key in [k for k in secondary if k in curves and curves[k]['type'] == 'event']:
-            for vol, txt in curves[key]['data']:
-                if not txt.isdigit(): continue
-                if xlim and not (xlim[0] <= vol <= xlim[1]): continue
-                ax1.axvline(x=vol, color='grey', linestyle='--', alpha=0.5)
-                ax1.text(vol, 0.02, txt, transform=ax1.get_xaxis_transform(), rotation=90, fontsize=8)
 
-        # Plot Curves
-        colors = ['tab:blue', 'tab:red', 'tab:green', 'tab:orange', 'tab:purple']
-        all_lines = []
-        plot_keys = [self.options['primary_curve']] + [k for k in secondary if k in curves and curves[k]['type'] == 'signal']
-        
-        for i, key in enumerate(plot_keys):
-            if key not in curves or not curves[key]['data']: continue
-            vol, val = zip(*curves[key]['data'])
-            if norm:
-                mn, mx = min(val), max(val)
-                val = [(v - mn) / (mx - mn) * 100 if mx != mn else 0 for v in val]
-                ax, label = ax1, "Relative Intensity (%)"
-            else:
-                ax = ax1 if i == 0 else ax1.twinx()
-                if i > 1: ax.spines['right'].set_position(('outward', 60 * (i-1)))
-                label = f"{key} ({curves[key]['unit']})"
-            
-            line, = ax.plot(vol, val, color=colors[i % 5], label=key, linewidth=1.2)
-            all_lines.append(line)
-            ax.set_ylabel(label, color=colors[i % 5]); ax.tick_params(axis='y', labelcolor=colors[i % 5])
+def _auto_spin(prefix, decimals=2):
+    s = QDoubleSpinBox()
+    s.setRange(AUTO, 99999)
+    s.setDecimals(decimals)
+    s.setPrefix(prefix)
+    s.setSpecialValueText(prefix + "auto")
+    s.setValue(AUTO)
+    s.setKeyboardTracking(False)
+    return s
 
-        ax1.set_xlabel('Volume (mL)'); ax1.set_title(title); ax1.grid(True, alpha=0.3)
-        if xlim: ax1.set_xlim(xlim)
-        if ylim and not norm: ax1.set_ylim(ylim)
-        ax1.legend(all_lines, [l.get_label() for l in all_lines], loc='upper left')
-        
-        # High-Quality Save
-        plt.savefig(out_path, dpi=self.options['dpi'], bbox_inches='tight')
-        plt.close()
 
-# --- Graphical User Interface ---
+def _val(spin):
+    return None if spin.value() == AUTO else spin.value()
+
 
 class ChromatogramPlotter(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("ÄKTA Smart Plotter Pro")
-        self.setMinimumSize(850, 750)
-        
-        # Set Program Icon
-        icon_path = os.path.join(os.path.dirname(__file__), "icon.ico")
+        self.resize(1500, 920)
+        self.setAcceptDrops(True)
+        icon_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icon.ico")
         if os.path.exists(icon_path):
             self.setWindowIcon(QIcon(icon_path))
+        self.settings = QSettings("AktaPlotter", "AktaPlotter")
+        self.samples = []
+        self.loader = None
 
-        self.selected_files = []
-        central = QWidget(); self.setCentralWidget(central); layout = QVBoxLayout(central)
-        
-        # 1. File Selection
-        g1 = QGroupBox("1. Manage Data"); layout.addWidget(g1); l1 = QVBoxLayout(g1)
-        hb1 = QHBoxLayout(); l1.addLayout(hb1)
-        btn_add = QPushButton("Add Files"); btn_add.clicked.connect(self.add_files)
-        btn_dir = QPushButton("Add Folder"); btn_dir.clicked.connect(self.add_folder)
-        self.btn_scan = QPushButton("Scan for Curves"); self.btn_scan.clicked.connect(self.scan)
-        self.btn_scan.setStyleSheet("background-color: #2196F3; color: white; font-weight: bold;")
-        hb1.addWidget(btn_add); hb1.addWidget(btn_dir); hb1.addWidget(self.btn_scan)
-        self.file_label = QLabel("No files selected"); l1.addWidget(self.file_label)
+        self.redraw_timer = QTimer(singleShot=True, interval=150)
+        self.redraw_timer.timeout.connect(self.redraw)
 
-        # 2. Axes Configuration
-        g2 = QGroupBox("2. Axis Configuration"); layout.addWidget(g2); l2 = QVBoxLayout(g2)
-        self.primary_cb = QComboBox(); l2.addWidget(QLabel("Primary (Left):")); l2.addWidget(self.primary_cb)
-        self.secondary_list = QListWidget(); self.secondary_list.setSelectionMode(QAbstractItemView.MultiSelection)
-        l2.addWidget(QLabel("Secondary (Right/Events):")); l2.addWidget(self.secondary_list)
-        
-        # 3. Export & Quality
-        g3 = QGroupBox("3. Export Settings"); layout.addWidget(g3); l3 = QVBoxLayout(g3)
-        hb3 = QHBoxLayout(); l3.addLayout(hb3)
-        self.xmin, self.xmax, self.ymin, self.ymax = QDoubleSpinBox(), QDoubleSpinBox(), QDoubleSpinBox(), QDoubleSpinBox()
-        for s in [self.xmin, self.xmax, self.ymin, self.ymax]: s.setRange(-1000, 9999); hb3.addWidget(s)
-        self.xmin.setPrefix("Xmin: "); self.xmax.setPrefix("Xmax: "); self.ymin.setPrefix("Ymin: "); self.ymax.setPrefix("Ymax: ")
-        
-        hb4 = QHBoxLayout(); l3.addLayout(hb4)
-        self.norm_chk = QCheckBox("Normalize (%)"); hb4.addWidget(self.norm_chk)
-        self.format_cb = QComboBox(); self.format_cb.addItems(["png", "jpg", "pdf", "svg", "tiff"]); hb4.addWidget(self.format_cb)
-        
-        # High Quality DPI Setting
-        l_dpi = QLabel("Quality (DPI):"); hb4.addWidget(l_dpi)
-        self.dpi_sb = QSpinBox(); self.dpi_sb.setRange(72, 1200); self.dpi_sb.setValue(300); hb4.addWidget(self.dpi_sb)
-        
-        self.out_path = QLineEdit(); b_out = QPushButton("Output Folder"); b_out.clicked.connect(self.set_output)
-        hb4.addWidget(self.out_path); hb4.addWidget(b_out)
+        split = QSplitter()
+        self.setCentralWidget(split)
+        left = QScrollArea()
+        left.setWidgetResizable(True)
+        left.setWidget(self._build_left())
+        split.addWidget(left)
+        split.addWidget(self._build_preview())
+        split.setStretchFactor(1, 1)
+        split.setSizes([520, 980])
+        self.on_layout_changed()
 
-        self.log = QTextEdit(); self.log.setReadOnly(True); self.log.setMaximumHeight(100); layout.addWidget(self.log)
-        self.pbar = QProgressBar(); self.pbar.hide(); layout.addWidget(self.pbar)
-        self.run_btn = QPushButton("Generate Plots"); self.run_btn.clicked.connect(self.run_plots)
-        self.run_btn.setStyleSheet("background-color: #4CAF50; color: white; font-weight: bold; height: 40px;")
-        layout.addWidget(self.run_btn)
+    # ---------- UI ----------
+    def _build_left(self):
+        w = QWidget()
+        lay = QVBoxLayout(w)
+
+        g1 = QGroupBox("1. Runs  (drag UNICORN .zip / .csv files or folders onto the window)")
+        l1 = QVBoxLayout(g1)
+        hb = QHBoxLayout()
+        for text, fn in (("Add files", self.add_files), ("Add folder", self.add_folder),
+                         ("Remove selected", self.remove_selected), ("Clear", self.clear_all)):
+            b = QPushButton(text)
+            b.clicked.connect(fn)
+            hb.addWidget(b)
+        l1.addLayout(hb)
+
+        self.table = QTableWidget(0, 5)
+        self.table.setHorizontalHeaderLabels(["Use", "Display name (editable)", "Curves", "Inj. (mL)", "Source"])
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        hh = self.table.horizontalHeader()
+        hh.setSectionResizeMode(COL_NAME, QHeaderView.Stretch)
+        hh.setSectionResizeMode(COL_SRC, QHeaderView.Interactive)
+        for col, width in ((COL_USE, 40), (COL_CURVES, 55), (COL_INJ, 65), (COL_SRC, 120)):
+            self.table.setColumnWidth(col, width)
+        self.table.setMinimumHeight(180)
+        self.table.itemChanged.connect(self.on_item_changed)
+        self.table.itemSelectionChanged.connect(self.schedule_redraw)
+        l1.addWidget(self.table)
+
+        hb2 = QHBoxLayout()
+        for text, fn in (("Move up", lambda: self.move_selected(-1)), ("Move down", lambda: self.move_selected(+1)),
+                         ("Check all", lambda: self.set_all_used(True)), ("Uncheck all", lambda: self.set_all_used(False))):
+            b = QPushButton(text)
+            b.clicked.connect(fn)
+            hb2.addWidget(b)
+        l1.addLayout(hb2)
+        lay.addWidget(g1, 1)
+
+        g2 = QGroupBox("2. Plot")
+        l2 = QVBoxLayout(g2)
+        row = QHBoxLayout()
+        self.layout_cb = QComboBox()
+        self.layout_cb.addItems(plotting.LAYOUTS)
+        self.layout_cb.setCurrentText(self.settings.value("layout", plotting.LAYOUTS[0], str))
+        row.addWidget(QLabel("Layout:"))
+        row.addWidget(self.layout_cb, 1)
+        l2.addLayout(row)
+
+        row = QHBoxLayout()
+        self.primary_cb = QComboBox()
+        self.scale_cb = QComboBox()
+        self.scale_cb.addItems(["Autoscale / normalized", "Shared y-scale (raw)"])
+        row.addWidget(QLabel("Curve:"))
+        row.addWidget(self.primary_cb, 1)
+        row.addWidget(QLabel("Scale:"))
+        row.addWidget(self.scale_cb)
+        l2.addLayout(row)
+        self.hint = QLabel("")
+        self.hint.setWordWrap(True)
+        self.hint.setStyleSheet("color: gray;")
+        l2.addWidget(self.hint)
+
+        self.secondary_label = QLabel("")
+        l2.addWidget(self.secondary_label)
+        self.secondary_list = QListWidget()
+        self.secondary_list.setSelectionMode(QAbstractItemView.MultiSelection)
+        self.secondary_list.setMaximumHeight(110)
+        l2.addWidget(self.secondary_list)
+
+        self.title_edit = QLineEdit()
+        self.title_edit.setPlaceholderText("Figure title (optional; Overlay / Stacked)")
+        l2.addWidget(self.title_edit)
+
+        self.xmin, self.xmax = _auto_spin("X min: "), _auto_spin("X max: ")
+        self.ymin, self.ymax = _auto_spin("Y min: "), _auto_spin("Y max: ")
+        row = QHBoxLayout()
+        row.addWidget(self.xmin)
+        row.addWidget(self.xmax)
+        b = QPushButton("Reset axes")
+        b.setToolTip("Set all axis limits back to auto")
+        b.clicked.connect(lambda: [s.setValue(AUTO) for s in (self.xmin, self.xmax, self.ymin, self.ymax)])
+        row.addWidget(b)
+        l2.addLayout(row)
+        row = QHBoxLayout()
+        row.addWidget(self.ymin)
+        row.addWidget(self.ymax)
+        row.addStretch(1)
+        l2.addLayout(row)
+
+        row = QHBoxLayout()
+        self.align_chk = QCheckBox("x = 0 at injection")
+        self.align_chk.setToolTip("Shift each run so its injection mark is at 0 mL "
+                                  "(lines up runs that had different equilibration / loading volumes)")
+        self.norm_chk = QCheckBox("Normalize (%)")
+        self.norm_chk.setToolTip("Individual layout: scale every curve to 0-100 % on one axis")
+        row.addWidget(self.align_chk)
+        row.addWidget(self.norm_chk)
+        row.addStretch(1)
+        l2.addLayout(row)
+
+        row = QHBoxLayout()
+        self.peaks_chk = QCheckBox("Peak labels / markers")
+        self.prom_sb = QSpinBox()
+        self.prom_sb.setRange(1, 90)
+        self.prom_sb.setValue(5)
+        self.prom_sb.setPrefix("min. height: ")
+        self.prom_sb.setSuffix(" %")
+        self.prom_sb.setToolTip("Only peaks at least this tall (as % of the visible signal range) are labelled")
+        self.font_sb = QSpinBox()
+        self.font_sb.setRange(4, 14)
+        self.font_sb.setValue(7)
+        self.font_sb.setPrefix("Label font: ")
+        row.addWidget(self.peaks_chk)
+        row.addWidget(self.prom_sb)
+        row.addWidget(self.font_sb)
+        l2.addLayout(row)
+        lay.addWidget(g2)
+
+        g3 = QGroupBox("3. Export")
+        l3 = QVBoxLayout(g3)
+        row = QHBoxLayout()
+        self.out_dir = QLineEdit(self.settings.value("out_dir", "", str))
+        self.out_dir.setPlaceholderText("Output folder")
+        b = QPushButton("Browse…")
+        b.clicked.connect(self.pick_out_dir)
+        row.addWidget(self.out_dir)
+        row.addWidget(b)
+        l3.addLayout(row)
+        row = QHBoxLayout()
+        self.file_edit = QLineEdit("combined_chromatograms")
+        self.file_edit.setToolTip("File name for Overlay / Stacked figures (Individual uses each run's name)")
+        self.fmt_cb = QComboBox()
+        self.fmt_cb.addItems(["png", "pdf", "svg", "tiff", "jpg"])
+        self.dpi_sb = QSpinBox()
+        self.dpi_sb.setRange(72, 1200)
+        self.dpi_sb.setValue(300)
+        self.dpi_sb.setPrefix("DPI: ")
+        row.addWidget(self.file_edit, 1)
+        row.addWidget(self.fmt_cb)
+        row.addWidget(self.dpi_sb)
+        l3.addLayout(row)
+        self.export_btn = QPushButton("Export")
+        self.export_btn.setStyleSheet("background-color: #4CAF50; color: white; font-weight: bold; height: 34px;")
+        self.export_btn.clicked.connect(self.export)
+        l3.addWidget(self.export_btn)
+        self.pbar = QProgressBar()
+        self.pbar.hide()
+        l3.addWidget(self.pbar)
+        lay.addWidget(g3)
+
+        self.warn_label = QLabel("")
+        self.warn_label.setWordWrap(True)
+        self.warn_label.setStyleSheet("color: #b45309;")
+        lay.addWidget(self.warn_label)
+        self.log = QTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setMaximumHeight(90)
+        lay.addWidget(self.log)
+
+        for sig in (self.scale_cb.currentIndexChanged, self.primary_cb.currentIndexChanged,
+                    self.secondary_list.itemSelectionChanged, self.title_edit.textChanged,
+                    self.xmin.valueChanged, self.xmax.valueChanged, self.ymin.valueChanged,
+                    self.ymax.valueChanged, self.align_chk.toggled, self.norm_chk.toggled,
+                    self.peaks_chk.toggled, self.prom_sb.valueChanged, self.font_sb.valueChanged):
+            sig.connect(self.schedule_redraw)
+        self.layout_cb.currentIndexChanged.connect(self.on_layout_changed)
+        self.scale_cb.currentIndexChanged.connect(self.update_hint)
+        return w
+
+    def _build_preview(self):
+        self.fig = Figure(figsize=(10, 6), dpi=PREVIEW_DPI)
+        self.canvas = FigureCanvasQTAgg(self.fig)
+        self.scroll = QScrollArea()
+        self.scroll.setWidget(self.canvas)
+        self.scroll.setWidgetResizable(False)
+        return self.scroll
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self.schedule_redraw()
+
+    def individual(self):
+        return self.layout_cb.currentText() == plotting.INDIVIDUAL
+
+    def on_layout_changed(self):
+        ind = self.individual()
+        self.scale_cb.setEnabled(not ind)
+        self.norm_chk.setEnabled(ind)
+        self.title_edit.setEnabled(not ind)
+        self.file_edit.setEnabled(not ind)
+        self.secondary_label.setText(
+            "Extra curves (each gets its own y-axis) and marks (Fractions, Injection):" if ind else
+            "Marks shown in each panel (Fractions, Injection); signal curves are ignored here:"
+            if self.layout_cb.currentText() == 'Stacked panels' else
+            "(Overlay draws only the curve above; extra curves are not used)")
+        self.secondary_list.setEnabled(self.layout_cb.currentText() != 'Overlay')
+        self.export_btn.setText("Export one figure per checked run" if ind else "Export figure")
+        self.settings.setValue("layout", self.layout_cb.currentText())
+        self.update_hint()
+        self.schedule_redraw()
+
+    def update_hint(self):
+        layout, shared = self.layout_cb.currentText(), self.scale_cb.currentIndex() == 1
+        self.hint.setText({
+            ('Overlay', False): "Overlay: each run scaled to 0-100 % of its own visible range (compares shape).",
+            ('Overlay', True): "Overlay: raw values on one axis (compares amounts).",
+            ('Stacked panels', False): "Stacked: each panel uses its own y-range.",
+            ('Stacked panels', True): "Stacked: all panels share one y-range (heights comparable).",
+        }.get((layout, shared), "Individual: preview shows the selected run (or the first checked one); "
+                                "export writes one file per checked run."))
+        self.schedule_redraw()
+
+    # ---------- sample management ----------
+    def dragEnterEvent(self, e):
+        if e.mimeData().hasUrls():
+            e.acceptProposedAction()
+
+    def dropEvent(self, e):
+        self.load_paths([u.toLocalFile() for u in e.mimeData().urls()])
 
     def add_files(self):
-        files, _ = QFileDialog.getOpenFileNames(self, "Select Zip Files", "", "Zip (*.zip)")
-        if files: self.selected_files.extend(files); self.file_label.setText(f"{len(self.selected_files)} files loaded.")
-    
+        start = self.settings.value("in_dir", "", str)
+        files, _ = QFileDialog.getOpenFileNames(self, "Select UNICORN results / exports", start,
+                                                "ÄKTA data (*.zip *.csv);;UNICORN result (*.zip);;Curve export (*.csv)")
+        if files:
+            self.settings.setValue("in_dir", str(Path(files[0]).parent))
+            self.load_paths(files)
+
     def add_folder(self):
-        d = QFileDialog.getExistingDirectory(self, "Select Folder")
-        if d: self.selected_files.extend([str(p) for p in Path(d).glob("*.zip")]); self.file_label.setText(f"{len(self.selected_files)} files loaded.")
+        d = QFileDialog.getExistingDirectory(self, "Select folder", self.settings.value("in_dir", "", str))
+        if d:
+            self.settings.setValue("in_dir", d)
+            self.load_paths([d])
 
-    def set_output(self):
-        d = QFileDialog.getExistingDirectory(self, "Select Output Folder")
-        if d: self.out_path.setText(d)
+    def load_paths(self, paths):
+        if self.loader and self.loader.isRunning():
+            self.log.append("Still loading - try again in a moment.")
+            return
+        have = {s['path'] for s in self.samples}
+        files = [str(p) for p in unicorn.collect_files(paths) if str(p) not in have]
+        if not files:
+            self.log.append("No new .zip / .csv files to add.")
+            return
+        self.log.append(f"Loading {len(files)} file(s)…")
+        self.loader = LoadThread(files)
+        self.loader.loaded.connect(self.on_loaded)
+        self.loader.failed.connect(lambda p, m: self.log.append(f"✗ {Path(p).name}: {m}"))
+        self.loader.finished_all.connect(lambda: self.log.append("Done loading."))
+        self.loader.start()
 
-    def scan(self):
-        if not self.selected_files: return
-        r = PcUni6(self.selected_files[0]); r.load(); r.load_all_xml()
-        if 'Chrom.1' in r:
-            keys = sorted(r['Chrom.1'].keys())
-            self.primary_cb.clear(); self.secondary_list.clear(); self.primary_cb.addItems(keys); self.secondary_list.addItems(keys)
+    def on_loaded(self, sample):
+        self.samples.append(sample)
+        for w in sample['warnings']:
+            self.log.append(f"⚠ {sample['name']}: {w}")
+        self.refresh_table()
+        self.refresh_curve_choices()
+        self.schedule_redraw()
 
-    def run_plots(self):
-        if not self.selected_files or not self.out_path.text(): return
-        opts = {
-            'primary_curve': self.primary_cb.currentText(),
-            'secondary_curves': [i.text() for i in self.secondary_list.selectedItems()],
-            'xlim': (self.xmin.value(), self.xmax.value()) if self.xmax.value() > 0 else None,
-            'ylim': (self.ymin.value(), self.ymax.value()) if self.ymax.value() > 0 else None,
-            'normalize': self.norm_chk.isChecked(), 
-            'format': self.format_cb.currentText(), 
-            'dpi': self.dpi_sb.value()
-        }
-        self.run_btn.setEnabled(False); self.pbar.show()
-        self.t = ProcessingThread(self.selected_files, self.out_path.text(), opts)
-        self.t.log.connect(self.log.append); self.t.progress.connect(lambda v, m: self.pbar.setValue(v))
-        self.t.finished.connect(lambda: (self.run_btn.setEnabled(True), self.pbar.hide(), QMessageBox.information(self, "Done", "Complete.")))
-        self.t.start()
+    def refresh_curve_choices(self):
+        """Curve pickers list every curve in any loaded run; keep the user's picks."""
+        current = self.primary_cb.currentText() or self.settings.value("primary", "", str)
+        picked = {i.text() for i in self.secondary_list.selectedItems()}
+        names = unicorn.signal_names(self.samples)
+        self.primary_cb.blockSignals(True)
+        self.primary_cb.clear()
+        self.primary_cb.addItems(names)
+        if current in names:
+            self.primary_cb.setCurrentText(current)
+        self.primary_cb.blockSignals(False)
+        self.secondary_list.blockSignals(True)
+        self.secondary_list.clear()
+        for n in unicorn.all_plot_names(self.samples):
+            self.secondary_list.addItem(n)
+            if n in picked:
+                self.secondary_list.item(self.secondary_list.count() - 1).setSelected(True)
+        self.secondary_list.blockSignals(False)
+
+    def remove_selected(self):
+        rows = {i.row() for i in self.table.selectedIndexes()}
+        self.samples = [s for i, s in enumerate(self.samples) if i not in rows]
+        self.refresh_table()
+        self.refresh_curve_choices()
+        self.schedule_redraw()
+
+    def clear_all(self):
+        self.samples = []
+        self.refresh_table()
+        self.refresh_curve_choices()
+        self.schedule_redraw()
+
+    def move_selected(self, delta):
+        rows = sorted({i.row() for i in self.table.selectedIndexes()})
+        if not rows:
+            return
+        order = list(range(len(self.samples)))
+        for r in (rows if delta < 0 else reversed(rows)):
+            t = r + delta
+            if 0 <= t < len(order) and t not in rows:
+                order[r], order[t] = order[t], order[r]
+        self.samples = [self.samples[i] for i in order]
+        self.refresh_table()
+        self.table.clearSelection()
+        mode = self.table.selectionMode()
+        self.table.setSelectionMode(QAbstractItemView.MultiSelection)
+        for r in rows:
+            self.table.selectRow(min(max(r + delta, 0), len(self.samples) - 1))
+        self.table.setSelectionMode(mode)
+        self.schedule_redraw()
+
+    def set_all_used(self, state):
+        for s in self.samples:
+            s['use'] = state
+        self.refresh_table()
+        self.schedule_redraw()
+
+    def refresh_table(self):
+        self.table.blockSignals(True)
+        self.table.setRowCount(len(self.samples))
+        for r, s in enumerate(self.samples):
+            use = QTableWidgetItem()
+            use.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+            use.setCheckState(Qt.Checked if s['use'] else Qt.Unchecked)
+            name = QTableWidgetItem(s['name'])
+            sig = [n for n, c in s['curves'].items() if c['type'] == 'signal']
+            curves = QTableWidgetItem(str(len(sig)))
+            curves.setToolTip("\n".join(sig))
+            inj = QTableWidgetItem("-" if s['injection'] is None else f"{s['injection']:.2f}")
+            src = QTableWidgetItem(Path(s['path']).name + (f" [{s['run']}]" if s.get('run') else ""))
+            src.setToolTip(s['path'])
+            for it in (curves, inj, src):
+                it.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+            for c, it in enumerate((use, name, curves, inj, src)):
+                self.table.setItem(r, c, it)
+        self.table.blockSignals(False)
+
+    def on_item_changed(self, item):
+        s = self.samples[item.row()]
+        if item.column() == COL_USE:
+            s['use'] = item.checkState() == Qt.Checked
+        elif item.column() == COL_NAME:
+            s['name'] = item.text()
+        self.schedule_redraw()
+
+    def used(self):
+        return [s for s in self.samples if s['use']]
+
+    def preview_sample(self):
+        rows = sorted({i.row() for i in self.table.selectedIndexes()})
+        if rows and rows[0] < len(self.samples):
+            return self.samples[rows[0]]
+        used = self.used()
+        return used[0] if used else None
+
+    # ---------- drawing ----------
+    def plot_kwargs(self):
+        lo, hi = _val(self.xmin), _val(self.xmax)
+        if lo is not None and hi is not None and hi <= lo:
+            lo = hi = None  # nonsensical range: ignore it
+        ylo, yhi = _val(self.ymin), _val(self.ymax)
+        if ylo is not None and yhi is not None and yhi <= ylo:
+            ylo = yhi = None
+        if self.primary_cb.currentText():
+            self.settings.setValue("primary", self.primary_cb.currentText())
+        return dict(
+            primary=self.primary_cb.currentText(),
+            secondary=[i.text() for i in self.secondary_list.selectedItems()],
+            xlim=(lo, hi) if (lo is not None or hi is not None) else None,
+            ylim=(ylo, yhi) if (ylo is not None or yhi is not None) else None,
+            normalize=self.norm_chk.isChecked(),
+            shared_scale=self.scale_cb.currentIndex() == 1,
+            align_injection=self.align_chk.isChecked(),
+            peaks=self.peaks_chk.isChecked(),
+            peak_prominence=self.prom_sb.value() / 100.0,
+            label_fontsize=self.font_sb.value(),
+            title=self.title_edit.text().strip() or None,
+        )
+
+    def schedule_redraw(self):
+        self.redraw_timer.start()
+
+    def redraw(self):
+        layout = self.layout_cb.currentText()
+        if self.individual():
+            s = self.preview_sample()
+            samples = [s] if s else []
+        else:
+            samples = self.used()
+        w, h = plotting.figure_size(layout, len(samples))
+        # Shrink the preview to fit the pane's width (export size is unaffected).
+        avail = max(self.scroll.viewport().width() - 4, 300)
+        dpi = min(PREVIEW_DPI, avail / w)
+        self.fig.set_dpi(dpi)
+        self.fig.set_size_inches(w, h)
+        self.canvas.setFixedSize(int(w * dpi), int(h * dpi))
+        warnings = []
+        if not samples:
+            self.fig.clear()
+            self.fig.text(0.5, 0.5, "Add UNICORN .zip results or .csv exports, then check the runs to plot",
+                          ha='center', va='center', color='gray')
+        else:
+            try:
+                warnings = plotting.draw(self.fig, layout, samples, **self.plot_kwargs())
+            except Exception as e:
+                self.fig.clear()
+                self.fig.text(0.5, 0.5, f"Could not draw: {e}", ha='center', va='center', color='firebrick')
+        self.warn_label.setText("\n".join(f"⚠ {w}" for w in warnings))
+        self.canvas.draw_idle()
+
+    # ---------- export ----------
+    def pick_out_dir(self):
+        d = QFileDialog.getExistingDirectory(self, "Output folder", self.out_dir.text())
+        if d:
+            self.out_dir.setText(d)
+
+    @staticmethod
+    def _safe(name):
+        return "".join("_" if c in '<>:"/\\|?*' else c for c in name).strip() or "chromatogram"
+
+    def _save(self, layout, samples, out):
+        fig = Figure(figsize=plotting.figure_size(layout, len(samples)))
+        FigureCanvasAgg(fig)
+        plotting.draw(fig, layout, samples, **self.plot_kwargs())
+        fig.savefig(out, dpi=self.dpi_sb.value())
+
+    def export(self):
+        samples = self.used()
+        if not samples:
+            QMessageBox.warning(self, "Nothing to export", "Check at least one run.")
+            return
+        if not self.out_dir.text().strip():
+            QMessageBox.warning(self, "No output folder", "Choose an output folder first.")
+            return
+        out_dir = Path(self.out_dir.text().strip())
+        out_dir.mkdir(parents=True, exist_ok=True)
+        self.settings.setValue("out_dir", str(out_dir))
+        ext = self.fmt_cb.currentText()
+        layout = self.layout_cb.currentText()
+
+        if not self.individual():
+            out = out_dir / f"{self._safe(self.file_edit.text())}.{ext}"
+            if out.exists() and QMessageBox.question(
+                    self, "Overwrite?", f"{out.name} already exists. Overwrite it?") != QMessageBox.Yes:
+                return
+            try:
+                self._save(layout, samples, out)
+            except Exception as e:
+                QMessageBox.critical(self, "Export failed", str(e))
+                return
+            self.log.append(f"✓ Saved {out}")
+            return
+
+        outs, seen = [], set()
+        for s in samples:
+            stem = self._safe(s['name'])
+            base, k = stem, 2
+            while stem.lower() in seen:
+                stem = f"{base}_{k}"
+                k += 1
+            seen.add(stem.lower())
+            outs.append(out_dir / f"{stem}.{ext}")
+        existing = [o for o in outs if o.exists()]
+        if existing and QMessageBox.question(
+                self, "Overwrite?", f"{len(existing)} of {len(outs)} files already exist in "
+                                    f"{out_dir}. Overwrite them?") != QMessageBox.Yes:
+            return
+        self.export_btn.setEnabled(False)
+        self.pbar.setRange(0, len(samples))
+        self.pbar.setValue(0)
+        self.pbar.show()
+        ok = 0
+        for i, (s, out) in enumerate(zip(samples, outs), 1):
+            try:
+                self._save(layout, [s], out)
+                ok += 1
+                self.log.append(f"✓ {out.name}")
+            except Exception as e:
+                self.log.append(f"✗ {s['name']}: {e}")
+            self.pbar.setValue(i)
+            QApplication.processEvents()
+        self.pbar.hide()
+        self.export_btn.setEnabled(True)
+        QMessageBox.information(self, "Done", f"Saved {ok} of {len(samples)} figure(s) to {out_dir}.")
+
 
 if __name__ == '__main__':
-    app = QApplication(sys.argv); app.setStyle('Fusion'); win = ChromatogramPlotter(); win.show(); sys.exit(app.exec_())
+    app = QApplication(sys.argv)
+    app.setStyle('Fusion')
+    win = ChromatogramPlotter()
+    win.show()
+    sys.exit(app.exec_())

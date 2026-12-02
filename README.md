@@ -59,96 +59,61 @@ python BatchChromatogramPlotter.py <path/to/input_folder> <path/to/output_folder
 
 # ÄKTA Smart Plotter Pro
 
-A high-performance GUI application designed to automatically batch process ÄKTA UNICORN™ result `.zip` files and generate publication-quality chromatogram plots.
+A GUI for plotting ÄKTA chromatograms straight from UNICORN™ result `.zip` files or UNICORN curve-export `.csv` files: one figure per run, or several runs combined in an overlay or stacked panels, with a live preview.
 ![Example GUI](sample2.png)
 ---
 
-## Description
+## Inputs
 
-**ÄKTA Smart Plotter Pro** provides a modern, user-friendly interface to automate the extraction and visualization of protein purification data. Designed specifically for *UNICORN 6+* result exports, it handles the complex nested ZIP structures and binary data unpacking internally—eliminating the need for external UNICORN licenses or manual exporting from the workstation.
+* **UNICORN 6+ result `.zip` files**: parsed directly (nested ZIPs, binary curve data). You don't need a UNICORN licence or a manual export.
+* **UNICORN curve-export `.csv` files**: UTF-16 or UTF-8; tab, comma or semicolon separated. The 3-row header is chromatogram / curve name / unit, followed by x,y column pairs per curve. Event columns (Injection, Fractions) are read as marks. A CSV that holds several chromatograms loads as one run per chromatogram.
 
-This tool is ideal for researchers who need to standardize their data visualization for lab notebooks, presentations, and high-impact publications.
+Add files or folders with the buttons, or drag them onto the window.
 
-![Example Chromatogram Plot](sample3.png)
----
+## Layouts
 
-## Features
+| Layout | What it draws | Export |
+|---|---|---|
+| **Overlay** | One curve (e.g. `UV 1_280`) from every checked run on one axis. *Autoscale*: each run scaled to 0–100 % of its visible range (compares shape). *Shared*: raw mAU (compares amounts). Optional peak markers. | one figure |
+| **Stacked panels** | The same curve, one panel per run, shared x-axis, run name in the panel. Peak volumes labelled; Fractions / Injection marks drawn if they are ticked in the curve list. *Autoscale* or *shared* y-range. | one figure |
+| **Individual** | The original plot: a primary curve plus secondary curves on their own y-axes (or all normalized to %), with fraction / injection marks. The preview shows the selected run. | one file per checked run |
 
-* **Intuitive GUI**: A professional interface with progress tracking and real-time logging.
-* **Deep ZIP Parsing**: Automatically handles nested internal data structures to find UV, Conductivity, Pressure, and pH curves.
-* **Intelligent Fraction Filtering**:
-* Uses strict numeric filtering (`isdigit`) to keep plots clean.
-* Automatically hides system labels like "Waste", "Inject", or "Out 1".
+## Options
 
-
-* **Publication-Ready Exports**:
-* Supports **PNG, JPG, PDF, and TIFF**.
-* Customizable resolution with a dedicated **DPI (Dots Per Inch)** selector (up to 1200 DPI).
-
-
-* **Advanced Axis Control**:
-* Set manual X (Volume) and Y (Intensity) limits.
-* Optional **0–100% Normalization** for easier run-to-run comparison.
-* Automatic multi-axis scaling for diverse signal types.
-
-
-* **Standalone Windows Integration**: Includes a custom taskbar icon fix for seamless Windows desktop use.
-
----
+* **Runs table**: check/uncheck runs, rename them (display name only) and reorder them.
+* **x = 0 at injection**: shifts each run so its injection mark sits at 0 mL, which lines up runs with different equilibration or loading volumes.
+* **Curve stand-ins**: if a run has no curve with the chosen name, the same wavelength under another detector number is used (`UV 1_280` ↔ `UV 2_280`) and a warning is shown. 280 and 220 nm are never swapped.
+* **Peak labels / markers**: detected with `scipy.signal.find_peaks`. Only peaks at least *min. height* % of the visible signal range are kept.
+* Manual X/Y limits, figure title, label font size.
+* **Export**: PNG, PDF, SVG, TIFF or JPG at 72–1200 DPI.
 
 ## Requirements
 
-* **Python 3.8+**
-* `PyQt5` (For the interface)
-* `matplotlib` (For high-quality rendering)
-* `xmltodict` (For data parsing)
+Python 3.8+, `PyQt5`, `matplotlib`, `numpy`, `scipy`, `xmltodict`
 
----
-
-## Setup
-
-1. **Clone or Download**: Save the script and your `icon.ico` file to a local directory.
-2. **Install Dependencies**:
 ```bash
-pip install PyQt5 matplotlib xmltodict
-
+pip install -r requirements.txt
+python akta_plotter_gui.py
 ```
 
+## Code layout
 
+* `unicorn.py`: loaders (`.zip` parser, `.csv` parser), curve lookup
+* `plotting.py`: Individual / Overlay / Stacked drawing into a matplotlib Figure
+* `akta_plotter_gui.py`: the GUI
+* `BatchChromatogramPlotter.py`: the original command-line batch script (zip only)
 
----
-
-## Usage
-
-### Running the Script
-
-Launch the application via your terminal:
-
-```bash
-python akta_plotter_pro.py
-
-```
-
-### Workflow
-
-1. **Load Data**: Click **Add Files** or **Add Folder** to select your UNICORN `.zip` exports.
-2. **Scan**: Use the blue **Scan for Curves** button to detect available signals in your files.
-3. **Configure**: Select your primary curve (e.g., UV 280) and secondary curves (e.g., Cond, Fractions).
-4. **Export**: Set your desired DPI and output folder, then click **Generate Plots**.
-
-### Compiling to a Standalone Executable (.exe)
-
-To create a single Windows application file that includes the custom icon:
+### Compiling to a standalone executable (.exe)
 
 ```bash
-python -m PyInstaller --onefile --windowed --icon="icon.ico" --add-data "icon.ico;." --hidden-import="matplotlib.backends.backend_svg" --hidden-import="matplotlib.backends.backend_pdf" --hidden-import="matplotlib.backends.backend_agg" --name "AKTA_Plotter" akta_plotter_gui.py
+build.bat        # -> dist\AKTA_Plotter.exe
 ```
 
 ---
 
 ## License
 
-This project is open-source and available under the [MIT License](https://www.google.com/search?q=LICENSE).
+This project is open-source and available under the [MIT License](LICENSE).
 
 ---
 
